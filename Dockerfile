@@ -11,7 +11,8 @@ COPY prisma ./prisma
 COPY src ./src
 RUN --mount=type=secret,id=npm_token \
   export NPM_TOKEN="$(cat /run/secrets/npm_token 2>/dev/null || true)" && \
-  yarn prisma generate && yarn build && yarn workspaces focus --production
+  yarn prisma generate && yarn build && yarn workspaces focus --production \
+  && rm -rf node_modules/node-gyp node_modules/tar
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production
