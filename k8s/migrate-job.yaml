@@ -1,0 +1,23 @@
+# Job de migracao Prisma (ADR-007, B17). O CD aplica antes do rollout; __IMAGE__ e a mesma imagem da app.
+# A imagem de runtime nao tem npm/npx (hardening): o CLI do prisma roda direto pelo node.
+apiVersion: batch/v1
+kind: Job
+metadata: { name: migrate-auth-service, namespace: fiapx }
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector: { eks.amazonaws.com/nodegroup: apps }
+      securityContext:
+        { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: migrate
+          image: __IMAGE__
+          command: ['node', 'node_modules/prisma/build/index.js', 'migrate', 'deploy']
+          envFrom: [{ secretRef: { name: auth-service-env } }]
+          env: [{ name: HOME, value: /tmp }, { name: CHECKPOINT_DISABLE, value: '1' }]
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: { sizeLimit: 64Mi } }]

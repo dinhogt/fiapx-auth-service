@@ -88,22 +88,47 @@ jobs:
       - run: aws eks update-kubeconfig --name fiapx-homolog --region $AWS_REGION
       - name: Secrets (Secrets Manager → K8s Secret)
         run: |
-          aws secretsmanager get-secret-value --secret-id fiapx/homolog/$SERVICE --query SecretString --output text > /tmp/s.json
-          kubectl -n fiapx create secret generic $SERVICE-env --from-env-file=<(jq -r 'to_entries[]|"\(.key)=\(.value)"' /tmp/s.json) \
-            --dry-run=client -o yaml | kubectl apply -f -
-          rm -f /tmp/s.json
+          set -euo pipefail
+          aws secretsmanager get-secret-value --secret-id "fiapx/homolog/$SERVICE" --query SecretString --output text > /tmp/s.json
+          d=$(mktemp -d)
+          # Um arquivo por chave: preserva valores multilinha (PEM do JWT).
+          jq -r 'keys[]' /tmp/s.json | while read -r k; do jq -j --arg k "$k" '.[$k]' /tmp/s.json > "$d/$k"; done
+          kubectl -n fiapx create secret generic "$SERVICE-env" --from-file="$d" --dry-run=client -o yaml \
+            | kubectl apply --server-side --force-conflicts -f -
+          echo "VIDEO_PROCESS_QUEUE_URL=$(jq -r '.VIDEO_PROCESS_QUEUE_URL // empty' /tmp/s.json)" >> "$GITHUB_ENV"
+          rm -rf /tmp/s.json "$d"
+      - name: Render manifests
+        run: |
+          set -euo pipefail
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          case "$SERVICE" in
+            auth-service) IRSA=auth ;; video-service) IRSA=video ;;
+            video-worker) IRSA=worker ;; notification-service) IRSA=notification ;;
+          esac
+          mkdir -p /tmp/k8s
+          for f in k8s/*.yaml; do
+            sed -e "s#__IMAGE__#$IMAGE#g" \
+              -e "s#__IRSA_ARN__#arn:aws:iam::$ACCOUNT:role/fiapx-homolog-$IRSA-irsa#g" \
+              -e "s#__VIDEO_PROCESS_QUEUE_URL__#$VIDEO_PROCESS_QUEUE_URL#g" "$f" > "/tmp/$f"
+          done
+          if grep -l '__[A-Z_]*__' /tmp/k8s/*.yaml; then echo "::error::placeholder sem valor"; exit 1; fi
+          kubectl apply --dry-run=server -f /tmp/k8s/
       - name: Migrate (exceto worker)
         if: env.SERVICE != 'video-worker'
         run: |
-          sed "s#__IMAGE__#$IMAGE#g" k8s/migrate-job.yaml | kubectl -n fiapx apply -f -
-          kubectl -n fiapx wait --for=condition=complete job/migrate-$SERVICE --timeout=180s
+          kubectl -n fiapx delete job "migrate-$SERVICE" --ignore-not-found
+          kubectl apply -f /tmp/k8s/migrate-job.yaml
+          if ! kubectl -n fiapx wait --for=condition=complete "job/migrate-$SERVICE" --timeout=180s; then
+            kubectl -n fiapx logs "job/migrate-$SERVICE" || true; exit 1; fi
       - name: Rollout (undo em falha, AC-101)
         run: |
-          sed "s#__IMAGE__#$IMAGE#g" $K8S_MANIFEST | kubectl apply -f -
-          if ! kubectl -n fiapx rollout status deploy/$SERVICE --timeout=180s; then
-            kubectl -n fiapx rollout undo deploy/$SERVICE; exit 1; fi
+          kubectl apply -f "/tmp/$K8S_MANIFEST"
+          if ! kubectl -n fiapx rollout status "deploy/$SERVICE" --timeout=180s; then
+            kubectl -n fiapx rollout undo "deploy/$SERVICE"; exit 1; fi
       - name: Smoke
-        run: kubectl -n fiapx run smoke-$GITHUB_RUN_ID --rm -i --restart=Never --image=curlimages/curl -- curl -fsS http://$SERVICE.fiapx.svc:3000/health/ready
+        run: |
+          kubectl -n fiapx exec "deploy/$SERVICE" -- node -e \
+            "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
