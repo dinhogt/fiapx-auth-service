@@ -78,6 +78,8 @@
     "typescript-eslint": "^8.46.3"
   },
   "resolutions": {
-    "cross-spawn": "^7.1.2"
+    "cross-spawn": "^7.1.2",
+    "deepmerge-ts": "^8.0.0",
+    "effect": "^3.22.1"
   }
 }
